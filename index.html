@@ -1456,6 +1456,7 @@ async function submitScore(){
   if(state.submitted) return;
   if(state.pts <= 0){ state.submitted = true; state.submitOk = false; return; }
   state.submitted = true;
+  const game = state.game;
   try{
     const r = await fetch(API_URL, {
       method: 'POST',
@@ -1470,6 +1471,7 @@ async function submitScore(){
         duration_s: Math.min(7200, Math.round((Date.now() - state.started) / 1000))
       })
     });
+    if(game !== state.game) return;
     state.submitOk = r.ok || r.status === 201;
     track('clikea_score_submitted', {ok: state.submitOk, score: state.pts, difficulty: state.difficulty});
     if(state.submitOk) loadRank();
@@ -1480,6 +1482,7 @@ async function submitScore(){
   setSubmitLine();
 }
 async function loadRank(){
+  const game = state.game;
   try{
     const url = API_URL + '?select=id&difficulty=eq.' + encodeURIComponent(state.difficulty)
       + '&score=gt.' + state.pts + '&limit=1';
@@ -1489,6 +1492,7 @@ async function loadRank(){
       return parseInt(((r.headers.get('content-range') || '').split('/')[1] || ''), 10);
     };
     const [n, total] = await Promise.all([count(url), count(all)]);
+    if(game !== state.game) return;
     if(!isNaN(n)){
       state.rank = n + 1;
       if(!isNaN(total)) state.rankTotal = total;
@@ -1514,17 +1518,36 @@ function setSubmitLine(){
   }
   loadEndBoard();
 }
+// Vide le mini-classement de fin : aucune ligne d'une partie précédente ne doit rester affichée.
+function resetEndBoard(){
+  loadEndBoard.key = null; state.game = (state.game || 0) + 1;
+  const box = $('#endBoard'), rows = $('#endBoardRows'); if(rows) rows.innerHTML = ''; if(box) box.hidden = true;
+}
 async function loadEndBoard(){
   const box = $('#endBoard'), rows = $('#endBoardRows'); if(!box || !rows) return;
   const diff = state.kind === 'free' ? 'arcade' : 'daily';
-  const key = diff + '|' + state.pts + '|' + (state.rank || '') + '|' + (state.player || '');
+  const day = diff === 'daily' ? (state.day || parisDay()) : parisDay();
+  const key = diff + '|' + day + '|' + state.pts + '|' + (state.rank || '') + '|' + (state.player || '');
   if(loadEndBoard.key === key) return; loadEndBoard.key = key;
-  const data = (await fetchBoard(diff, parisDay())) || [];
-  if(loadEndBoard.key !== key) return;
-  const top = (data || []).slice(0, 3);
+  const data = (await fetchBoard(diff, day)) || [];
+  // Une autre partie (ou la grille du jour rouverte) a pris la main pendant le chargement : on jette.
+  if(loadEndBoard.key !== key || (state.kind === 'free' ? 'arcade' : 'daily') !== diff) return;
+  const all = data.slice();
+  let mine = all.findIndex(r => isMine(r));
+  // Mon score pas encore listé (partie sans nom) : je le range à sa place par score, ex aequo après les plus anciens.
+  if(mine < 0 && state.submitOk && state.pts > 0){
+    let at = all.findIndex(r => r.score < state.pts); if(at < 0) at = all.length;
+    all.splice(at, 0, {name: state.player || (dailyStore()[state.day] || {}).player || (UI[lang] || UI.fr).me, score: state.pts, me: true});
+    mine = at;
+  }
+  const top = all.slice(0, 3);
   const built = boardRowsHtml(top, diff);
   let html = built.html;
-  if(!built.found && state.rank && state.submitOk) html += meRowHtml(state.rank, top.length, state.pts, diff);
+  if(!built.found && mine >= 0){
+    // Hors du podium : rang réel quand la liste complète ne me contient pas encore, sinon ma place dans la liste.
+    const rank = mine < data.length || !state.rank ? mine + 1 : Math.max(state.rank, mine + 1);
+    html += meRowHtml(rank, top.length, state.pts, diff);
+  }
   if(!html){ box.hidden = true; return; }
   rows.innerHTML = html;
   box.hidden = false;
@@ -1679,6 +1702,7 @@ function beginGame(queue, kind, day, resume, slots){
   state.dexUnlocks = [];
   dexStore();
   state.submitted = false; state.submitOk = null; state.rank = null; state.rankTotal = null; state.submitP = null; state.secsSaved = null; state.beatPct = null;
+  resetEndBoard();
   const nr = $('#nameRow'); if(nr) nr.hidden = true;
   const rl = $('#rankLine'); if(rl) rl.hidden = true;
   $('#end').classList.remove('ready');
@@ -1732,6 +1756,7 @@ const SETTINGS = {rare_common: 0.6, rare_rare: 0.3, pts_carre_rare: 4, pts_carre
   free_conf_min: 0.85, free_zone_min: 0.5, free_share_conf: 0.25, free_share_defi: 0.15, free_explore: 0.1,
   free_session_step: 0.15, free_repeat_days: 3, calibrated_min: 8, ref_theta: 0};
 async function loadCalibration(){
+  if(typeof dexBase === 'function') dexBase();
   try{
     const [rs, rd] = await Promise.all([
       fetch(SB_REST + '/clikea_settings?select=key,value', {headers: apiHeaders()}),
@@ -1885,6 +1910,7 @@ function showDailyResult(rec){
   state.bestStreak = rec.bestStreak; state.started = rec.started; state.secsSaved = rec.secs;
   state.player = rec.player || ((($('#playerName') || {}).value) || '').trim() || savedName();
   state.last = null; state.rank = null; state.rankTotal = null; state.beatPct = null;
+  resetEndBoard();
   state.submitted = !!rec.sent; state.submitOk = rec.sent ? true : null; state.submitP = null;
   finish(true);
   if(!rec.sent && rec.day === parisDay()) submitDaily();
@@ -1934,7 +1960,9 @@ async function boardRank(day, period){
   }catch(e){ return null; }
 }
 async function loadDailyRank(){
+  const game = state.game;
   const br = await boardRank(state.day, 'day');
+  if(game !== state.game) return;
   if(br){ state.rank = br.rank; state.rankTotal = br.total; state.submitOk = true; setSubmitLine(); return; }
   const base = SB_REST + '/clikea_daily_scores?select=day&day=eq.' + state.day;
   const count = async (url) => {
@@ -2486,10 +2514,16 @@ function dexCut(){
 function dexRar(p){ const c = dexCut(); return p.d >= c.d2 ? 2 : p.d >= c.d1 ? 1 : 0; }
 function dexStateOf(rec){ return rec && rec[1] > 0 ? 'found' : (rec && rec[0] > 0 ? 'miss' : 'new'); }
 // Produits du Clikedex : le réseau en jeu (cœur + déjà vus), plus tout produit que le joueur a croisé.
+// Le catalogue est figé sur les données publiées : la calibration en ligne (qui change p.r) ne le fait plus bouger.
+let DEX_BASE = null;
+function dexBase(){
+  if(!DEX_BASE) DEX_BASE = new Set(PRODUCTS.filter(p => !p.x && (p.k || (p.r || 0) > 0)).map(p => p.n));
+  return DEX_BASE;
+}
 function dexList(){
-  const d = dexStore();
+  const d = dexStore(), base = dexBase();
   const out = [];
-  PRODUCTS.forEach((p, i) => { if(!p.x && (p.k || (p.r || 0) > 0 || d[p.n])) out.push(i); });
+  PRODUCTS.forEach((p, i) => { if(!p.x && (base.has(p.n) || d[p.n])) out.push(i); });
   return out;
 }
 function dexStats(){
@@ -3103,9 +3137,14 @@ $('#metaScore').textContent = '0 pt';
 (function initLang(){
   let saved = null;
   try{ saved = localStorage.getItem('clikea-lang'); }catch(e){}
-  const nav = (navigator.language || 'fr').slice(0,2).toLowerCase();
+  // Langue : ?lang= du lien, puis choix mémorisé, puis navigateur ; anglais pour toute autre langue.
+  let forced = null;
+  try{ forced = (new URLSearchParams(location.search).get('lang') || '').slice(0,2).toLowerCase(); }catch(e){}
+  const navs = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'])
+    .map(l => String(l || '').slice(0,2).toLowerCase());
+  const nav = navs.find(l => LANGS.includes(l)) || 'en';
   // La suite de contrôles part toujours du français, quelle que soit la langue mémorisée.
-  applyLang(SELFTEST ? 'fr' : (saved || (LANGS.includes(nav) ? nav : 'fr')));
+  applyLang(SELFTEST ? 'fr' : (LANGS.includes(forced) ? forced : (saved || nav)));
   const sel = $('#lang');
   if(sel) sel.addEventListener('change', (e) => applyLang(e.target.value));
   track('clikea_view', {lang: lang, referrer: document.referrer || null});
@@ -3599,6 +3638,8 @@ if(location.search.includes('selftest')){
     ok(dr[0] === 3 && dr[1] === 2 && dr[2] === 3 && dr[3] > 0,'clikedex : vu 3, trouvé 2, meilleur Cash');
     const ds = dexStats();
     ok(ds.found === 1 && ds.miss === 0 && ds.cash === 1 && ds.total === pool && ds.acc === 67,'clikedex : stats calculées');
+    const flip = PRODUCTS.find(p => !p.x && !p.k && p.r > 0);
+    if(flip){ const r0 = flip.r; flip.r = 0; ok(dexStats().total === pool,'clikedex : total figé malgré la calibration en ligne'); flip.r = r0; }
     const outP = PRODUCTS.find(p => !p.x && !p.k && !(p.r > 0));
     if(outP){ dexRecord(outP, false, 'duo'); ok(dexList().length === pool + 1,'clikedex : produit croisé hors réseau ajouté'); }
     renderDexLink();
